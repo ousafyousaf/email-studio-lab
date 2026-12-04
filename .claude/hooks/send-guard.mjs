@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // PreToolUse send guard for the Resend MCP server.
-// Allows email only to @resend.dev test addresses and to MY_EMAIL.
-// Exit 0 = allow, exit 2 = block (reason on stderr). Fails closed.
+// Tools that reach whole lists are always blocked here.
+// For everything else, Mailroom's guard decides (one tested copy of the recipient rule:
+// only @example.com and @resend.dev). Exit 0 = allow, exit 2 = block (reason on stderr). Fails closed.
+
+import { spawnSync } from "node:child_process";
 
 const ALWAYS_BLOCK = new Set([
   "send-broadcast",
@@ -9,23 +12,10 @@ const ALWAYS_BLOCK = new Set([
   "send-inbox-draft",
   "send-new-inbox-email",
 ]);
-const CHECK_RECIPIENTS = new Set(["send-email", "send-batch-emails"]);
 
 function block(reason) {
   process.stderr.write(`Send guard blocked this: ${reason}\n`);
   process.exit(2);
-}
-
-function addresses(value) {
-  if (value == null) return [];
-  const list = Array.isArray(value) ? value : String(value).split(",");
-  return list.flatMap((v) => {
-    if (v && typeof v === "object") return addresses(v.email ?? v.address ?? "");
-    const s = String(v).trim();
-    if (!s) return [];
-    const m = s.match(/<([^>]+)>/);
-    return [(m ? m[1] : s).trim().toLowerCase()];
-  });
 }
 
 let raw = "";
@@ -44,19 +34,12 @@ process.stdin.on("end", () => {
   if (ALWAYS_BLOCK.has(tool)) {
     block(`${tool} can reach whole lists of people, so it is never allowed from this studio.`);
   }
-  if (!CHECK_RECIPIENTS.has(tool)) process.exit(0);
 
-  const myEmail = (process.env.MY_EMAIL ?? "").trim().toLowerCase();
-  const ti = input?.tool_input ?? {};
-  const emails = tool === "send-batch-emails" ? (Array.isArray(ti.emails) ? ti.emails : Array.isArray(ti) ? ti : [ti]) : [ti];
-
-  const all = [];
-  for (const e of emails) for (const f of ["to", "cc", "bcc"]) all.push(...addresses(e?.[f]));
-  if (all.length === 0) block("no recipient address found in the call.");
-
-  for (const a of all) {
-    const ok = a.endsWith("@resend.dev") || (myEmail !== "" && a === myEmail);
-    if (!ok) block(`${a} is not a Resend test address (@resend.dev) or your own email (MY_EMAIL).`);
+  // Pass the tool call to Mailroom's guard and use its answer.
+  const result = spawnSync("mailroom", ["guard"], { input: raw, encoding: "utf8" });
+  if (result.error || result.status === null) {
+    block("Mailroom is not installed, so recipients cannot be checked. Install it: uv tool install git+https://github.com/ousafyousaf/mailroom@v1.1");
   }
+  if (result.status !== 0) block((result.stderr || "Mailroom's guard refused this call.").trim());
   process.exit(0);
 });
